@@ -71,7 +71,24 @@ def build_vocabs_from_parquet(parquet_path, max_len=64):
         d["<pad>"], d["<bos>"], d["<eos>"] = 0, 1, 2
     return src2i, tgt2i
 
+def load_vocab_from_model(model_path):
+    """Load vocabulary from the model's corresponding vocab file."""
+    vocab_path = model_path.replace(".pt", "_vocab.pth")
+    if os.path.exists(vocab_path):
+        bundle = torch.load(vocab_path, map_location="cpu")
+        print(f"Loaded vocab from {vocab_path}")
+        if "languages" in bundle:
+            print(f"Model trained on languages: {', '.join(bundle['languages'])}")
+        return bundle["src2i"], bundle["tgt2i"]
+    else:
+        raise FileNotFoundError(
+            f"Vocabulary file not found: {vocab_path}\n"
+            f"Make sure the model was trained with the updated train.py script."
+        )
+
+
 def load_or_build_vocab(parquet_path, vocab_dir="vocab"):
+    """Legacy function for backward compatibility."""
     os.makedirs(vocab_dir, exist_ok=True)
     vocab_path = os.path.join(vocab_dir, "vocab.pth")
     if os.path.exists(vocab_path):
@@ -86,34 +103,66 @@ def load_or_build_vocab(parquet_path, vocab_dir="vocab"):
         return src2i, tgt2i
 
 
-def greedy_decode(model, src_ids, src_mask, src2i, i2tgt, max_len=64):
+def greedy_decode(model, src_ids, src_mask, tgt2i, i2tgt, max_len=64):
+    """
+    Greedy decoding for transliteration.
+    
+    Args:
+        model: The trained model
+        src_ids: Source token IDs [1, src_len]
+        src_mask: Source padding mask [1, src_len]
+        tgt2i: Target vocabulary (char to index)
+        i2tgt: Inverse target vocabulary (index to char)
+        max_len: Maximum decoding length
+    """
     device = src_ids.device
-    ys = torch.tensor([[src2i["<bos>"]]], device=device)
+    bos_id = tgt2i["<bos>"]
+    eos_id = tgt2i["<eos>"]
+    pad_id = tgt2i["<pad>"]
+    
+    ys = torch.tensor([[bos_id]], device=device)
+    
     for _ in range(max_len):
-        tgt_mask = ys == src2i["<pad>"]
+        tgt_mask = ys == pad_id
         out = model(src_ids, ys, src_mask, tgt_mask)
         next_id = int(out[0, -1].argmax())
         ys = torch.cat([ys, torch.tensor([[next_id]], device=device)], dim=1)
-        if next_id == src2i["<eos>"]:
+        if next_id == eos_id:
             break
 
     chars = []
     for idx in ys[0].tolist()[1:]:
-        if idx == src2i["<eos>"]:
+        if idx == eos_id:
             break
         chars.append(i2tgt.get(idx, ""))
     return "".join(chars)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model_path",   default="hin_xlit_small.pt")
-    parser.add_argument("--parquet_path", default="data/hin_train.parquet")
-    parser.add_argument("--vocab_dir",    default="vocab")
-    parser.add_argument("--device",       default="cuda" if torch.cuda.is_available() else "cpu")
+    parser = argparse.ArgumentParser(description="Interactive transliteration inference")
+    parser.add_argument("--model_path", default="hin_xlit_small.pt",
+                        help="Path to trained model")
+    parser.add_argument("--parquet_path", default=None,
+                        help="(Legacy) Path to parquet for vocab building")
+    parser.add_argument("--vocab_dir", default="vocab",
+                        help="(Legacy) Directory for vocab cache")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
+                        help="Device to run inference on")
     args = parser.parse_args()
 
-    src2i, tgt2i = load_or_build_vocab(args.parquet_path, args.vocab_dir)
+    # Try to load vocab from model file first (new method)
+    try:
+        src2i, tgt2i = load_vocab_from_model(args.model_path)
+    except FileNotFoundError as e:
+        print(f"Warning: {e}")
+        if args.parquet_path:
+            print("Falling back to legacy vocab loading...")
+            src2i, tgt2i = load_or_build_vocab(args.parquet_path, args.vocab_dir)
+        else:
+            print("Error: No vocabulary found and no parquet_path provided.")
+            print("Please provide --parquet_path for legacy models.")
+            exit(1)
+    
     i2tgt = {i: c for c, i in tgt2i.items()}
 
     model = SmallTransformer(
@@ -124,15 +173,34 @@ if __name__ == "__main__":
     model.load_state_dict(torch.load(args.model_path, map_location=args.device))
     model.eval()
 
-    print("Ready! Type romanized Hindi words (or 'quit'):")
+    print("\n" + "="*60)
+    print("Interactive Transliteration")
+    print("="*60)
+    print("Type romanized text (or 'quit' to exit)")
+    print()
+    
     while True:
-        text = input("> ").strip()
-        if not text or text.lower() in ("quit", "exit"):
+        try:
+            text = input("> ").strip()
+            if not text or text.lower() in ("quit", "exit", "q"):
+                break
+            
+            # Encode input
+            ids = [src2i.get(c, src2i["<pad>"]) for c in text]
+            src_ids = torch.tensor([[src2i["<bos>"]] + ids + [src2i["<eos>"]]],
+                                   device=args.device)
+            src_mask = src_ids == src2i["<pad>"]
+            
+            # Decode
+            with torch.no_grad():
+                out = greedy_decode(model, src_ids, src_mask, tgt2i, i2tgt)
+            
+            print("→", out)
+            print()
+            
+        except KeyboardInterrupt:
+            print("\nExiting...")
             break
-        ids = [src2i.get(c, src2i["<pad>"]) for c in text]
-        src_ids = torch.tensor([[src2i["<bos>"]] + ids + [src2i["<eos>"]]],
-                               device=args.device)
-        src_mask = src_ids == src2i["<pad>"]
-        with torch.no_grad():
-            out = greedy_decode(model, src_ids, src_mask, src2i, i2tgt)
-        print("→", out)
+        except Exception as e:
+            print(f"Error: {e}")
+            continue

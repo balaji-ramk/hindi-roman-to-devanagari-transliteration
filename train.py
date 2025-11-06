@@ -67,14 +67,10 @@ class SmallTransformer(nn.Module):
 
 
 class TranslitDataset(Dataset):
-    def __init__(self, split, char2idx_src, char2idx_tgt, max_len=64):
-        data_files = {
-            "train": "data/hin_train.parquet",
-            "validation": "data/hin_valid.parquet"
-        }
-        ds = load_dataset("parquet", data_files=data_files)
+    def __init__(self, split, char2idx_src, char2idx_tgt, data_files, max_len=64):
+        ds = load_dataset("parquet", data_files=data_files, split=split)
         self.pairs = []
-        for ex in ds['train']:
+        for ex in ds:
             src = ex["english word"]
             tgt = ex["native word"]
             # filter too long or too short
@@ -88,8 +84,8 @@ class TranslitDataset(Dataset):
 
     def __getitem__(self, idx):
         src, tgt = self.pairs[idx]
-        src_ids = [1] + [self.src2i[c] for c in src] + [2]
-        tgt_ids = [1] + [self.tgt2i[c] for c in tgt] + [2]
+        src_ids = [1] + [self.src2i.get(c, 0) for c in src] + [2]
+        tgt_ids = [1] + [self.tgt2i.get(c, 0) for c in tgt] + [2]
         return torch.tensor(src_ids), torch.tensor(tgt_ids)
 
 def collate_fn(batch):
@@ -108,33 +104,70 @@ def collate_fn(batch):
     return src_pad, tgt_pad, src_mask, tgt_mask
 
 
-def build_vocabs(train_samples):
+def build_vocabs(data_files, max_len=64):
+    """Build vocabularies from all training data files."""
     src_chars = set()
     tgt_chars = set()
-    for src, tgt in train_samples:
-        src_chars.update(src)
-        tgt_chars.update(tgt)
+    
+    # Load all training data to build complete vocabulary
+    ds = load_dataset("parquet", data_files=data_files, split="train")
+    print(f"Building vocabulary from {len(ds)} samples...")
+    
+    for ex in ds:
+        src = ex["english word"]
+        tgt = ex["native word"]
+        if 1 < len(src) <= max_len and 1 < len(tgt) <= max_len:
+            src_chars.update(src)
+            tgt_chars.update(tgt)
 
     src2i = {c: i + 3 for i, c in enumerate(sorted(src_chars))}
     tgt2i = {c: i + 3 for i, c in enumerate(sorted(tgt_chars))}
     for d in (src2i, tgt2i):
         d["<pad>"], d["<bos>"], d["<eos>"] = 0, 1, 2
+    
+    print(f"Source vocab size: {len(src2i)}, Target vocab size: {len(tgt2i)}")
     return src2i, tgt2i
 
 
-def train(args):
-    raw_train = load_dataset("parquet", data_files="data/hin_train.parquet", split="train[:5%]")
-    samples = [(ex["english word"], ex["native word"]) for ex in raw_train]
-    src2i, tgt2i = build_vocabs(samples)
+def get_language_files(languages):
+    """Get data file paths for specified languages."""
+    train_files = [f"data/{lang}_train.parquet" for lang in languages]
+    val_files = [f"data/{lang}_valid.parquet" for lang in languages]
+    return {"train": train_files, "validation": val_files}
 
-    train_ds = TranslitDataset("train", src2i, tgt2i, max_len=args.max_len)
-    val_ds   = TranslitDataset("validation", src2i, tgt2i, max_len=args.max_len)
+
+def train(args):
+    # Parse language list
+    languages = [lang.strip() for lang in args.languages.split(",")]
+    print(f"Training model for languages: {', '.join(languages)}")
+    
+    # Get data files
+    data_files = get_language_files(languages)
+    print(f"Train files: {data_files['train']}")
+    print(f"Validation files: {data_files['validation']}")
+    
+    # Build vocabularies from all training data
+    src2i, tgt2i = build_vocabs(data_files, max_len=args.max_len)
+    
+    # Save vocabularies
+    vocab_save_path = args.save_path.replace(".pt", "_vocab.pth")
+    torch.save({"src2i": src2i, "tgt2i": tgt2i, "languages": languages}, vocab_save_path)
+    print(f"Vocabularies saved to {vocab_save_path}")
+
+    # Create datasets
+    train_ds = TranslitDataset("train", src2i, tgt2i, data_files, max_len=args.max_len)
+    val_ds = TranslitDataset("validation", src2i, tgt2i, data_files, max_len=args.max_len)
+    
+    print(f"Training samples: {len(train_ds)}, Validation samples: {len(val_ds)}")
+    
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                               collate_fn=collate_fn, num_workers=2)
-    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False,
-                              collate_fn=collate_fn, num_workers=2)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
+                            collate_fn=collate_fn, num_workers=2)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
     model = SmallTransformer(
         src_vocab_size=len(src2i),
         tgt_vocab_size=len(tgt2i),
@@ -144,6 +177,9 @@ def train(args):
         dim_feedforward=args.ffn_dim,
         dropout=args.dropout,
     ).to(device)
+    
+    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+    
     optimizer = optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.98))
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.95)
     criterion = nn.CrossEntropyLoss(ignore_index=0)
@@ -166,7 +202,6 @@ def train(args):
         avg_train = total_loss / len(train_loader)
         print(f"Epoch {epoch} Train Loss: {avg_train:.4f}")
 
-
         model.eval()
         with torch.no_grad():
             val_loss = 0.0
@@ -183,20 +218,24 @@ def train(args):
         scheduler.step()
 
     torch.save(model.state_dict(), args.save_path)
-    print("Model saved to", args.save_path)
+    print(f"Model saved to {args.save_path}")
+    print(f"Vocabulary saved to {vocab_save_path}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--epochs",     type=int, default=10)
-    parser.add_argument("--lr",         type=float, default=1e-3)
-    parser.add_argument("--d_model",    type=int, default=128)
-    parser.add_argument("--nhead",      type=int, default=2)
-    parser.add_argument("--layers",     type=int, default=4)
-    parser.add_argument("--ffn_dim",    type=int, default=512)
-    parser.add_argument("--dropout",    type=float, default=0.1)
-    parser.add_argument("--max_len",    type=int, default=64)
-    parser.add_argument("--save_path",  type=str, default="hin_xlit_small.pt")
+    parser = argparse.ArgumentParser(description="Train transliteration model for one or more languages")
+    parser.add_argument("--languages",  type=str, default="hin",
+                        help="Comma-separated language codes (e.g., 'asm,ben,gom,guj,hin,mai,mar,nep,pan')")
+    parser.add_argument("--batch_size", type=int, default=64, help="Batch size for training")
+    parser.add_argument("--epochs",     type=int, default=10, help="Number of epochs")
+    parser.add_argument("--lr",         type=float, default=1e-3, help="Learning rate")
+    parser.add_argument("--d_model",    type=int, default=128, help="Embedding dimension")
+    parser.add_argument("--nhead",      type=int, default=2, help="Number of attention heads")
+    parser.add_argument("--layers",     type=int, default=4, help="Number of transformer layers")
+    parser.add_argument("--ffn_dim",    type=int, default=512, help="Feedforward layer size")
+    parser.add_argument("--dropout",    type=float, default=0.1, help="Dropout rate")
+    parser.add_argument("--max_len",    type=int, default=64, help="Max token length")
+    parser.add_argument("--save_path",  type=str, default="hin_xlit_small.pt",
+                        help="Path to save the model")
     args = parser.parse_args()
     train(args)
