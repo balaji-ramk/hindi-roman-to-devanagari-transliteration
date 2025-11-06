@@ -87,22 +87,36 @@ def download_and_prepare_language(lang_code, output_dir="data", max_samples=None
     
     try:
         # Load dataset from Hugging Face
-        # The Aksharantar dataset is organized by language
-        dataset_name = f"ai4bharat/Aksharantar"
+        # The Aksharantar dataset has all languages in one repo
+        # We need to load each language's files separately
+        dataset_name = "ai4bharat/Aksharantar"
         
         print(f"Loading {aksharantar_code} from {dataset_name}...")
         
-        # Try to load the dataset
-        # Note: The Aksharantar dataset structure may require specific loading
+        # Load only the specific language files
+        # The dataset structure has separate zip files per language
+        data_files = {
+            "train": f"zip://{aksharantar_code}_train.json::https://huggingface.co/datasets/ai4bharat/Aksharantar/resolve/main/{aksharantar_code}.zip",
+            "validation": f"zip://{aksharantar_code}_valid.json::https://huggingface.co/datasets/ai4bharat/Aksharantar/resolve/main/{aksharantar_code}.zip"
+        }
+        
         try:
-            # Attempt to load with language subset
-            ds = load_dataset(dataset_name, aksharantar_code)
+            # Load with specific data files to avoid schema conflicts
+            ds = load_dataset("json", data_files=data_files)
+            print(f"Successfully loaded {aksharantar_code} dataset")
         except Exception as e:
-            print(f"Could not load with subset '{aksharantar_code}': {e}")
-            print("Attempting to load full dataset and filter...")
-            # Alternative: load full dataset and filter
-            ds = load_dataset(dataset_name)
-            # Filter for specific language if needed
+            print(f"Error loading with direct URLs: {e}")
+            print("Trying alternative method...")
+            
+            # Alternative: Try loading from cache if already downloaded
+            try:
+                ds = load_dataset(dataset_name, data_files={
+                    "train": f"{aksharantar_code}_train.json",
+                    "validation": f"{aksharantar_code}_valid.json"
+                })
+            except Exception as e2:
+                print(f"Alternative method also failed: {e2}")
+                raise
         
         # Process train and validation splits
         for split in ["train", "validation"]:
@@ -126,6 +140,13 @@ def download_and_prepare_language(lang_code, output_dir="data", max_samples=None
                 print(f"Available columns: {df.columns.tolist()}")
                 continue
             
+            # Keep only the essential columns to avoid schema issues
+            essential_cols = ["english word", "native word"]
+            if "unique_identifier" in df.columns:
+                essential_cols.append("unique_identifier")
+            
+            df = df[essential_cols]
+            
             # Save as parquet
             output_file = os.path.join(output_dir, f"{lang_code}_{split}.parquet")
             df.to_parquet(output_file, index=False)
@@ -133,7 +154,9 @@ def download_and_prepare_language(lang_code, output_dir="data", max_samples=None
             
     except Exception as e:
         print(f"Error processing {lang_code}: {e}")
-        print(f"You may need to manually download the data for {lang_code}")
+        print(f"\nTroubleshooting: You may need to manually download the data.")
+        print(f"Visit: https://huggingface.co/datasets/ai4bharat/Aksharantar")
+        print(f"Download {aksharantar_code}.zip and extract to {output_dir}/")
         return False
     
     return True
