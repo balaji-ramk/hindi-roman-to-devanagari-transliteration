@@ -131,8 +131,23 @@ def build_vocabs(data_files, max_len=64):
 
 def get_language_files(languages):
     """Get data file paths for specified languages."""
+    import os
     train_files = [f"data/{lang}_train.parquet" for lang in languages]
-    val_files = [f"data/{lang}_valid.parquet" for lang in languages]
+    val_files = []
+    
+    # Support both _valid.parquet and _validation.parquet naming
+    for lang in languages:
+        valid_path = f"data/{lang}_valid.parquet"
+        validation_path = f"data/{lang}_validation.parquet"
+        
+        if os.path.exists(valid_path):
+            val_files.append(valid_path)
+        elif os.path.exists(validation_path):
+            val_files.append(validation_path)
+        else:
+            # Default to _valid.parquet (will error later if missing)
+            val_files.append(valid_path)
+    
     return {"train": train_files, "validation": val_files}
 
 

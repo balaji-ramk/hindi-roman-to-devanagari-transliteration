@@ -148,7 +148,7 @@ def download_and_prepare_language(lang_code, output_dir="data", max_samples=None
                 df = df[(df["english word"].str.len() > 0) & (df["native word"].str.len() > 0)]
                 
                 # Save as parquet
-                split_name = "train" if split == "train" else "validation"
+                split_name = "train" if split == "train" else "valid"
                 output_file = os.path.join(output_dir, f"{lang_code}_{split_name}.parquet")
                 df.to_parquet(output_file, index=False)
                 print(f"✓ Saved {len(df)} samples to {output_file}")
